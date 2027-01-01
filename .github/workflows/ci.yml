@@ -1,0 +1,31 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Blood
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.30
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood test
+      - run: mkdir -p out && blood build bgm.main -o out/bgm
+      - name: Every style renders, and the same seed gives the same file
+        run: |
+          for s in future rock battle kawaii drama; do
+            ./out/bgm 1 "out/$s-a.wav" "$s"
+            ./out/bgm 1 "out/$s-b.wav" "$s"
+            cmp "out/$s-a.wav" "out/$s-b.wav"
+          done
+      - name: Bad input is refused
+        run: |
+          for a in "abc out/x.wav rock" "-1 out/x.wav" "1 out/x.wav nope" "1 missing/x.wav kawaii" "1"; do
+            if ./out/bgm $a; then echo "accepted: $a"; exit 1; fi
+          done

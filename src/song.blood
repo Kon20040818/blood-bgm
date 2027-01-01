@@ -1,0 +1,115 @@
+namespace bgm
+
+pub struct Chord { pub root: i32, pub iv: Vec<i32> }
+
+priv fn ch(root: i32, kind: str) -> Chord {
+    let iv: Vec<i32> = if kind == "M9" { [0, 4, 7, 11, 14] } else if kind == "m9" { [0, 3, 7, 10, 14] } else if kind == "69" { [0, 4, 7, 9, 14] } else if kind == "7" { [0, 4, 7, 10] } else if kind == "m7" { [0, 3, 7, 10] } else if kind == "m" { [0, 3, 7] } else if kind == "M" { [0, 4, 7] } else { [0, 4, 7, 14] }
+    Chord { root, iv }
+}
+
+/// Eight one-bar chords, rooted relative to the major tonic.
+pub fn progression(k: u64) -> Vec<Chord> {
+    match k % 4 {
+        0 => [ch(5, "M9"), ch(7, "69"), ch(4, "m7"), ch(9, "m9"), ch(5, "M9"), ch(7, "69"), ch(9, "m9"), ch(0, "add9")]
+        1 => [ch(5, "M9"), ch(4, "7"), ch(9, "m9"), ch(7, "m7"), ch(5, "M9"), ch(4, "7"), ch(9, "m9"), ch(0, "add9")]
+        2 => [ch(9, "m9"), ch(5, "M9"), ch(0, "add9"), ch(7, "69"), ch(9, "m9"), ch(5, "M9"), ch(2, "m9"), ch(4, "7")]
+        _ => [ch(5, "M9"), ch(7, "69"), ch(9, "m9"), ch(0, "add9"), ch(2, "m9"), ch(4, "m7"), ch(5, "M9"), ch(7, "69")]
+    }
+}
+
+pub fn pc(x: i32) -> i32 { ((x % 12) + 12) % 12 }
+
+/// Chord notes folded into one octave above `low`, so neighbouring chords move smoothly.
+pub fn voicing(c: Chord, tonic: i32, low: i32) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for iv in c.iv { out.push(low + pc(tonic + c.root + iv - low)) }
+    out
+}
+
+/// True when a melody note suits the chord: a chord tone, or (off the beat) a pentatonic
+/// tone with no semitone clash against the chord.
+pub fn fits(midi: i32, c: Chord, tonic: i32, strong: bool) -> bool {
+    let rel = pc(midi - tonic)
+    let clash = false
+    for iv in c.iv {
+        let d = pc(rel - c.root - iv)
+        if d == 0 { return true }
+        if d == 1 || d == 11 { clash = true }
+    }
+    !strong && !clash && (rel == 0 || rel == 2 || rel == 4 || rel == 7 || rel == 9)
+}
+
+pub fn snap(target: i32, c: Chord, tonic: i32, strong: bool) -> i32 {
+    for d in 0i32..12 {
+        if fits(target + d, c, tonic, strong) { return target + d }
+        if fits(target - d, c, tonic, strong) { return target - d }
+    }
+    target
+}
+
+pub struct Cell { pub step: u64, pub len: u64, pub off: i32 }
+
+/// Turns a rhythm string into cells whose contour wanders but returns to the centre.
+pub fn motif(rhythm: str, mut rng: Rng) -> Vec<Cell> {
+    let out: Vec<Cell> = []
+    let off: i32 = rng.below(5).to_i32() - 1
+    for s in 0u64..16 {
+        if rhythm.byte(s) == 'x' {
+            let e = s + 1
+            while e < 16 && rhythm.byte(e) != 'x' { e += 1 }
+            out.push(Cell { step: s, len: std.num.min(e - s, 6u64), off })
+            let hop = [-5i32, -3, -2, 2, 3, 5, 7][rng.below(7)]
+            off += hop
+            if off > 9 { off -= 12 }
+            if off < -7 { off += 12 }
+        }
+    }
+    out
+}
+
+pub struct Song {
+    pub seed: u64
+    pub bpm: f32
+    pub tonic: i32
+    pub chords: Vec<Chord>
+    pub hook: Vec<Vec<Cell>>
+    pub stab_a: str
+    pub stab_b: str
+    pub kick_a: str
+    pub kick_b: str
+}
+
+pub fn compose(seed: u64) -> Song {
+    let rng = Rng.new(seed)
+    let rhythms = ["x..x..x...x.x...", "x.x.x..x..x.x.x.", "..x.x.x.x..x..x.", "x...x.x.x.x..x..", "x..x..x..x..x.x.", "x.x..x.x..x.x..."]
+    let ends = ["x..x..x.x.......", "x.x.x...x.......", "x..x..x...x....."]
+    let a = rng.below(6)
+    let b = (a + 1 + rng.below(5)) % 6
+    let hook: Vec<Vec<Cell>> = []
+    hook.push(motif(rhythms[a], mut rng))
+    hook.push(motif(rhythms[b], mut rng))
+    hook.push(motif(ends[rng.below(3)], mut rng))
+    hook.push(motif(rhythms[a], mut rng))
+    let stabs = ["x..x..x.x..x..x.", "x.....x.x.x...x.", "x..x..x...x.x...", "x.x...x..x..x.x."]
+    let sa = rng.below(4)
+    let sb = (sa + 1 + rng.below(3)) % 4
+    let kicks = ["x.....x...x.....", "x..x......x...x.", "x.....x..x......", "x.........x..x.."]
+    let ka = rng.below(4)
+    Song {
+        seed
+        bpm: 144.0 + 2.0 * rng.below(6).to_f32()
+        tonic: 57 + rng.below(8).to_i32()
+        chords: progression(rng.below(4))
+        hook
+        stab_a: stabs[sa].clone()
+        stab_b: stabs[sb].clone()
+        kick_a: kicks[ka].clone()
+        kick_b: kicks[(ka + 1) % 4].clone()
+    }
+}
+
+/// Which hook cell plays in each bar of an eight-bar phrase (A B A C / A B D C).
+pub fn hook_at(bar: u64) -> u64 { [0u64, 1, 0, 2, 0, 1, 3, 2][bar % 8] }
+
+/// Absolute frame of a (fractional) sixteenth step inside a bar.
+pub fn at(step_f: f32, bar: u64, s: f32) -> u64 { ((bar.to_f32() * 16.0 + s) * step_f).to_u64() }

@@ -1,0 +1,193 @@
+namespace bgm
+
+pub struct Hit { pub l: Vec<f32>, pub r: Vec<f32> }
+
+/// Pre-rendered kit. Several takes of each piece avoid the machine-gun effect.
+pub struct Kit {
+    pub kicks: Vec<Hit>
+    pub snares: Vec<Hit>
+    pub ghosts: Vec<Hit>
+    pub hats: Vec<Hit>
+    pub opens: Vec<Hit>
+    pub crashes: Vec<Hit>
+    pub toms: Vec<Hit>
+}
+
+/// Adds one decaying resonance, with an optional downward pitch fall.
+priv fn mode(mut v: Vec<f32>, hz: f32, amp: f32, tau: f32, fall: f32, fall_s: f32, phase: f32) {
+    let p = phase
+    for i in 0..v.len() {
+        let s = i.to_f32() / SR
+        p += hz * (1.0 + fall * std.f32.exp(-s / fall_s)) / SR
+        if p >= 1.0 { p -= 1.0 }
+        v[i] = v[i] + amp * std.f32.sin(TAU * p) * std.f32.exp(-s / tau) * std.num.min(1.0, s / 0.0004)
+    }
+}
+
+/// Filtered noise layer: `tau1` is the crack, `tau2` the tail, `mix` their balance.
+priv fn hiss(mut v: Vec<f32>, lo: f32, hi: f32, amp: f32, tau1: f32, tau2: f32, mix: f32, mut rng: Rng) {
+    let h = Biquad.high(lo, 0.7, SR)
+    let l = Biquad.low(hi, 0.7, SR)
+    for i in 0..v.len() {
+        let s = i.to_f32() / SR
+        let e = (1.0 - mix) * std.f32.exp(-s / tau1) + mix * std.f32.exp(-s / tau2)
+        v[i] = v[i] + l.step(h.step(rng.bi())) * amp * e
+    }
+}
+
+priv fn close(mut v: Vec<f32>, drive: f32, level: f32) {
+    let n = v.len()
+    for i in 0..n {
+        let e = std.num.min(1.0, (n - i).to_f32() / 1200.0)
+        v[i] = std.f32.tanh(v[i] * drive) * level * e
+    }
+}
+
+priv fn make_kick(hard: bool, mut rng: Rng) -> Hit {
+    let v = blank(frames(if hard { 0.30 } else { 0.36 }))
+    let hz: f32 = (if hard { 52.0 } else { 56.0 }) + rng.bi() * 0.3
+    mode(mut v, hz, 1.15, if hard { 0.15 } else { 0.12 }, if hard { 4.5 } else { 2.2 }, if hard { 0.016 } else { 0.012 }, 0.0)
+    mode(mut v, hz * 1.9, 0.28, 0.045, 0.8, 0.01, 0.1)
+    // Beater: a short knock and a bright slap so the kick reads through loud guitars.
+    mode(mut v, 1150.0, 0.35, 0.006, 0.4, 0.004, 0.25)
+    mode(mut v, 3600.0 + 200.0 * rng.bi(), 0.42, 0.005, 0.0, 0.01, 0.25)
+    hiss(mut v, 2500.0, 11000.0, 0.7, 0.004, 0.02, 0.12, mut rng)
+    let box = Biquad.peak(320.0, 0.9, -7.0, SR)
+    for i in 0..v.len() { v[i] = box.step(v[i]) }
+    close(mut v, if hard { 2.2 } else { 1.7 }, 0.9)
+    Hit { r: v.clone(), l: v }
+}
+
+priv fn make_snare(ghost: bool, clap: bool, mut rng: Rng) -> Hit {
+    let n = frames(0.42)
+    let body = blank(n)
+    let tune: f32 = 1.0 + rng.bi() * 0.008
+    let hits: f32 = 0.9 + 0.2 * rng.uni()
+    // Drum-head resonances of a tight 14-inch snare.
+    mode(mut body, 196.0 * tune, 0.75, 0.075, 0.55, 0.009, 0.0)
+    mode(mut body, 312.0 * tune, 0.42 * hits, 0.055, 0.3, 0.008, 0.2)
+    mode(mut body, 418.0 * tune, 0.26, 0.04, 0.1, 0.01, 0.4)
+    mode(mut body, 598.0 * tune, 0.20, 0.03, 0.1, 0.01, 0.1)
+    mode(mut body, 905.0 * tune, 0.16 * hits, 0.022, 0.0, 0.01, 0.6)
+    hiss(mut body, 1800.0, 12000.0, if ghost { 0.5 } else { 1.5 }, 0.006, 0.02, 0.1, mut rng)
+    let sides: Vec<Vec<f32>> = []
+    for _c in 0u64..2 {
+        // Snare wires rattle separately on each side, a moment after the stick.
+        let w = blank(n)
+        hiss(mut w, 1500.0, 9500.0, if ghost { 0.5 } else { 0.85 }, 0.03, 0.105, 0.6, mut rng)
+        hiss(mut w, 4200.0, 15000.0, 0.45, 0.02, 0.07, 0.5, mut rng)
+        if clap {
+            for k in 0u64..3 {
+                let c = blank(n)
+                hiss(mut c, 900.0, 7000.0, 0.9, 0.005, 0.08, if k == 2 { 0.45 } else { 0.0 }, mut rng)
+                let off = k * 480 + rng.below(90)
+                for i in off..n { w[i] = w[i] + c[i - off] }
+            }
+        }
+        for i in 0..n { w[i] = body[i] + w[i] * std.num.min(1.0, 0.35 + i.to_f32() / 130.0) }
+        close(mut w, 1.5, 0.82)
+        sides.push(move w)
+    }
+    Hit { l: sides[0].clone(), r: sides[1].clone() }
+}
+
+/// Metal: dozens of unrelated resonances that fade at their own speed, highs first.
+priv fn metal(secs: f32, tau: f32, lo: f32, hi: f32, count: u64, air: f32, level: f32, mut rng: Rng) -> Hit {
+    let n = frames(secs)
+    let sides: Vec<Vec<f32>> = []
+    let hz: Vec<f32> = []
+    for _k in 0..count { hz.push(lo * std.f32.pow(hi / lo, rng.uni())) }
+    for _c in 0u64..2 {
+        let v = blank(n)
+        for k in 0..count {
+            let f = hz[k] * (1.0 + 0.0015 * rng.bi())
+            let amp = (0.35 + 0.65 * rng.uni()) / std.f32.sqrt(count.to_f32())
+            let t = tau * (0.45 + 0.9 * rng.uni()) * std.f32.pow(lo / f, 0.35)
+            let (ws, wc) = std.f32.sin_cos(TAU * f / SR)
+            let d = decay(t)
+            let (y, x) = std.f32.sin_cos(TAU * rng.uni())
+            for i in 0..n {
+                v[i] = v[i] + y * amp
+                let nx = (x * wc - y * ws) * d
+                y = (x * ws + y * wc) * d
+                x = nx
+            }
+        }
+        hiss(mut v, lo * 1.6, 16000.0, air, tau * 0.10, tau * 0.55, 0.45, mut rng)
+        let cut = Biquad.high(lo, 0.7, SR)
+        for i in 0..n { v[i] = cut.step(v[i]) }
+        close(mut v, 1.3, level)
+        sides.push(move v)
+    }
+    Hit { l: sides[0].clone(), r: sides[1].clone() }
+}
+
+priv fn make_tom(hz: f32, mut rng: Rng) -> Hit {
+    let v = blank(frames(0.7))
+    mode(mut v, hz, 1.0, 0.19, 0.45, 0.028, 0.0)
+    mode(mut v, hz * 1.59, 0.42, 0.10, 0.3, 0.02, 0.3)
+    mode(mut v, hz * 2.14, 0.24, 0.07, 0.2, 0.02, 0.1)
+    mode(mut v, hz * 2.65, 0.14, 0.05, 0.1, 0.02, 0.7)
+    hiss(mut v, 1400.0, 8000.0, 0.8, 0.005, 0.03, 0.15, mut rng)
+    close(mut v, 1.6, 0.85)
+    Hit { r: v.clone(), l: v }
+}
+
+pub fn Kit.new(electro: bool, mut rng: Rng) -> Kit {
+    let k = Kit { kicks: [], snares: [], ghosts: [], hats: [], opens: [], crashes: [], toms: [] }
+    for _i in 0u64..3 {
+        k.kicks.push(make_kick(electro, mut rng))
+        k.snares.push(make_snare(false, electro, mut rng))
+        k.hats.push(metal(0.16, 0.035, 3800.0, 14500.0, 46, 0.55, 0.8, mut rng))
+    }
+    for _i in 0u64..2 {
+        k.ghosts.push(make_snare(true, false, mut rng))
+        k.opens.push(metal(0.55, 0.20, 3000.0, 14000.0, 50, 0.45, 0.8, mut rng))
+        k.crashes.push(metal(2.4, 0.95, 420.0, 13500.0, 90, 0.5, 0.9, mut rng))
+    }
+    for hz in [178.0f32, 142.0, 112.0, 86.0, 64.0] { k.toms.push(make_tom(hz, mut rng)) }
+    k
+}
+
+pub fn strike(mut b: audio.Buffer, pool: Vec<Hit>, at: u64, vel: f32, pan: f32, mut rng: Rng) {
+    let h = rng.below(pool.len())
+    ring_out(mut b, pool, h, at, vel * (0.94 + 0.12 * rng.uni()), pan)
+}
+
+pub fn ring_out(mut b: audio.Buffer, pool: Vec<Hit>, h: u64, at: u64, vel: f32, pan: f32) {
+    let (pl, pr) = audio.equal_power_pan(pan)
+    for i in 0..pool[h].l.len() { put(mut b, at + i, pool[h].l[i] * vel * pl * 1.414, pool[h].r[i] * vel * pr * 1.414) }
+}
+
+/// Puts the dry kit in a room: a compressed ambience layer and a parallel squash for weight.
+pub fn drum_room(mut b: audio.Buffer, t60: f32, amount: f32, squash: f32) {
+    let n = b.samples.len() / 2
+    let hall = audio.HouseholderFdnReverb.new(t60, 7.0, 0.3)
+    hall.set_input_hpf_hz(160.0)
+    hall.set_size(0.55)
+    let env: f32 = 0.0
+    let env2: f32 = 0.0
+    let air_l = Biquad.peak(9500.0, 0.6, 3.0, SR)
+    let air_r = Biquad.peak(9500.0, 0.6, 3.0, SR)
+    let warm = if n > 48000 { n - 48000 } else { 0u64 }
+    let out: Vec<f32> = Vec.with_capacity(2 * n)
+    for pass in 0u64..2 {
+        let from = if pass == 0 { warm } else { 0u64 }
+        for i in from..n {
+            let l = b.samples[2 * i]
+            let r = b.samples[2 * i + 1]
+            let (wl, wr) = hall.step(l * 0.5, r * 0.5, true)
+            let m = std.num.max(wl.abs(), wr.abs())
+            env += (if m > env { 0.01 } else { 0.00015 }) * (m - env)
+            let g = amount / (0.12 + env)
+            let d = std.num.max(l.abs(), r.abs())
+            env2 += (if d > env2 { 0.004 } else { 0.0003 }) * (d - env2)
+            let q = squash / (0.22 + env2)
+            if pass == 1 {
+                out.push(air_l.step(l + l * q + wl * g))
+                out.push(air_r.step(r + r * q + wr * g))
+            }
+        }
+    }
+    b.samples = out
+}

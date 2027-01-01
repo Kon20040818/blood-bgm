@@ -1,0 +1,124 @@
+namespace bgm
+
+pub const SR: f32 = 48000.0
+pub const TAU: f32 = 6.2831855
+
+/// Deterministic generator: the same seed always gives the same song.
+pub struct Rng { pub s: u64 }
+
+pub fn Rng.new(seed: u64) -> Rng { Rng { s: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15u64) ^ 0xD1B5_4A32_D192_ED03u64 } }
+
+pub fn Rng.next(mut r: Rng) -> u64 {
+    r.s = r.s.wrapping_add(0x9E37_79B9_7F4A_7C15u64)
+    let z: u64 = r.s
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9u64)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EBu64)
+    z ^ (z >> 31)
+}
+
+pub fn Rng.below(mut r: Rng, n: u64) -> u64 { r.next() % n }
+pub fn Rng.uni(mut r: Rng) -> f32 { (r.next() >> 40).to_f32() / 16777216.0 }
+pub fn Rng.bi(mut r: Rng) -> f32 { r.uni() * 2.0 - 1.0 }
+
+/// Adds one stereo sample. Writes past the end wrap to the head, so every tail loops seamlessly.
+pub fn put(mut b: audio.Buffer, i: u64, l: f32, r: f32) {
+    let n = b.samples.len() / 2
+    let k = (i % n) * 2
+    b.samples[k] = b.samples[k] + l
+    b.samples[k + 1] = b.samples[k + 1] + r
+}
+
+pub fn decay(tau_s: f32) -> f32 { std.f32.exp(-1.0 / (tau_s * SR)) }
+pub fn frames(s: f32) -> u64 { (s * SR).to_u64() }
+
+/// Band-limited saw at phase `p` (0..1) with increment `dp`.
+@inline
+pub fn saw(p: f32, dp: f32) -> f32 {
+    let y = 2.0 * p - 1.0
+    if p < dp {
+        let t = p / dp
+        y - (t + t - t * t - 1.0)
+    } else if p > 1.0 - dp {
+        let t = (p - 1.0) / dp
+        y - (t * t + t + t + 1.0)
+    } else { y }
+}
+
+/// Gain curve (1 = open) that dips on each kick and swells back over `len_s`.
+pub fn duck_curve(n: u64, kicks: Vec<u64>, len_s: f32, depth: f32) -> Vec<f32> {
+    let g: Vec<f32> = Vec.with_capacity(n)
+    for _i in 0..n { g.push(1.0) }
+    let len = frames(len_s)
+    for k in kicks {
+        for j in 0..len {
+            let x = j.to_f32() / len.to_f32()
+            let v = 1.0 - depth * (1.0 - x * x * (3.0 - 2.0 * x))
+            let i = (k + j) % n
+            if v < g[i] { g[i] = v }
+        }
+    }
+    g
+}
+
+/// Ping-pong echo plus hall, run twice so the loop start already carries the loop end's tail.
+pub fn space(send: audio.Buffer, echo: audio.Buffer, delay: u64) -> audio.Buffer {
+    let n = send.samples.len() / 2
+    let out = audio.Buffer.silent(48000u32, n)
+    let rl: Vec<f32> = Vec.with_capacity(delay)
+    let rr: Vec<f32> = Vec.with_capacity(delay)
+    for _i in 0..delay { rl.push(0.0); rr.push(0.0) }
+    let hall = audio.HouseholderFdnReverb.new(2.6, 22.0, 0.35)
+    hall.set_input_hpf_hz(260.0)
+    let lo_l: f32 = 0.0
+    let lo_r: f32 = 0.0
+    let warm = if n > 480000 { n - 480000 } else { 0u64 }
+    let h: u64 = 0
+    for pass in 0u64..2 {
+        let from = if pass == 0 { warm } else { 0u64 }
+        for i in from..n {
+            let dl = rl[h]
+            let dr = rr[h]
+            lo_l += 0.35 * (dl - lo_l)
+            lo_r += 0.35 * (dr - lo_r)
+            rl[h] = echo.samples[2 * i] + lo_r * 0.46
+            rr[h] = echo.samples[2 * i + 1] * 0.3 + lo_l * 0.46
+            h += 1
+            if h == delay { h = 0 }
+            let (wl, wr) = hall.step(send.samples[2 * i] + dl * 0.35, send.samples[2 * i + 1] + dr * 0.35, true)
+            if pass == 1 {
+                out.samples[2 * i] = wl + dl
+                out.samples[2 * i + 1] = wr + dr
+            }
+        }
+    }
+    out
+}
+
+/// Repeats the slice at `start` over `reps` slots: the classic glitch stutter.
+pub fn stutter(mut b: audio.Buffer, start: u64, slice: u64, reps: u64) {
+    let fade: f32 = 96.0
+    for r in 1..reps {
+        for j in 0..slice {
+            let a = (start + j) * 2
+            let d = (start + r * slice + j) * 2
+            if d + 1 < b.samples.len() {
+                let e = std.num.min(1.0, std.num.min(j.to_f32(), (slice - j).to_f32()) / fade)
+                b.samples[d] = b.samples[a] * e
+                b.samples[d + 1] = b.samples[a + 1] * e
+            }
+        }
+    }
+}
+
+/// Slows playback to a halt across `len` frames.
+pub fn tape_stop(mut b: audio.Buffer, start: u64, len: u64) {
+    let src: Vec<f32> = []
+    for j in 0..len * 2 { src.push(b.samples[start * 2 + j]) }
+    for j in 0..len {
+        let x = j.to_f32() / len.to_f32()
+        let pos = ((x - 0.5 * x * x) * len.to_f32()).to_u64()
+        let e = (1.0 - x) * std.num.min(1.0, (1.0 - x) * 4.0)
+        b.samples[(start + j) * 2] = src[pos * 2] * e
+        b.samples[(start + j) * 2 + 1] = src[pos * 2 + 1] * e
+    }
+}

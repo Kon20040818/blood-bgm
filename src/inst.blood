@@ -1,0 +1,301 @@
+namespace bgm
+
+pub struct Note {
+    pub at: u64
+    pub len: u64
+    pub midi: f32
+    pub vel: f32
+    pub pan: f32 = 0.0
+}
+
+pub struct SawTone {
+    pub detune: f32 = 22.0
+    pub width: f32 = 0.9
+    pub cut0: f32 = 9000.0
+    pub cut1: f32 = 3500.0
+    pub cut_s: f32 = 0.25
+    pub q: f32 = 0.8
+    pub atk_s: f32 = 0.004
+    pub rel_s: f32 = 0.07
+    /// Semitones below the note where the pitch starts, and how fast it arrives.
+    pub glide: f32 = 0.0
+    pub glide_s: f32 = 0.04
+    pub vib: f32 = 0.0
+}
+
+/// Seven detuned saws through a swept low-pass: chords, pads and leads.
+pub fn supersaw(mut b: audio.Buffer, n: Note, t: SawTone, mut rng: Rng) {
+    let spread: [f32; 7] = [-1.0, -0.62, -0.27, 0.0, 0.29, 0.66, 1.0]
+    let pans: [f32; 7] = [-1.0, 0.8, -0.5, 0.0, 0.5, -0.8, 1.0]
+    let ph: [f32; 7] = [0.0; 7]
+    let dp: [f32; 7] = [0.0; 7]
+    let gl: [f32; 7] = [0.0; 7]
+    let gr: [f32; 7] = [0.0; 7]
+    for v in 0u64..7 {
+        ph[v] = rng.uni()
+        dp[v] = audio.midi_to_hz(n.midi + spread[v] * t.detune / 100.0) / SR
+        let (l, r) = audio.equal_power_pan(pans[v] * t.width)
+        let g: f32 = if v == 3 { 0.5 } else { 0.34 }
+        gl[v] = l * g
+        gr[v] = r * g
+    }
+    let fl = audio.CytomicSvf.new(t.cut0, t.q)
+    let fr = audio.CytomicSvf.new(t.cut0, t.q)
+    let atk = t.atk_s * SR
+    let rel = decay(t.rel_s)
+    let total = n.len + frames(t.rel_s * 6.0)
+    let env: f32 = 1.0
+    let bend: f32 = 1.0
+    let (pl, pr) = audio.equal_power_pan(n.pan)
+    for i in 0..total {
+        if i % 32 == 0 {
+            let s = i.to_f32() / SR
+            let c = t.cut1 + (t.cut0 - t.cut1) * std.f32.exp(-s / t.cut_s)
+            fl.set_params(c, t.q)
+            fr.set_params(c, t.q)
+            let st = -t.glide * std.f32.exp(-s / t.glide_s)
+            let vib = if s > 0.12 { t.vib * std.f32.sin(TAU * 5.6 * s) } else { 0.0 }
+            bend = std.f32.exp2((st + vib) / 12.0)
+        }
+        let l: f32 = 0.0
+        let r: f32 = 0.0
+        for v in 0u64..7 {
+            let d = dp[v] * bend
+            let p = ph[v] + d
+            if p >= 1.0 { p -= 1.0 }
+            ph[v] = p
+            let y = saw(p, d)
+            l += y * gl[v]
+            r += y * gr[v]
+        }
+        if i >= n.len { env *= rel }
+        let a = if i.to_f32() < atk { i.to_f32() / atk } else { 1.0 }
+        let g = env * a * n.vel
+        put(mut b, n.at + i, fl.step(.LowPass, l) * g * pl * 1.414, fr.step(.LowPass, r) * g * pr * 1.414)
+    }
+}
+
+/// Sine sub plus a driven octave so the bass line survives small speakers.
+pub fn bass(mut b: audio.Buffer, n: Note) {
+    let f = audio.midi_to_hz(n.midi)
+    let p: f32 = 0.0
+    let q: f32 = 0.0
+    let q2: f32 = 0.5
+    let lp = audio.CytomicSvf.new(700.0, 1.1)
+    let rel = decay(0.025)
+    let env: f32 = 1.0
+    for i in 0..n.len + frames(0.15) {
+        let s = i.to_f32() / SR
+        let d = f / SR * (1.0 + 0.5 * std.f32.exp(-s / 0.012))
+        p += d
+        if p >= 1.0 { p -= 1.0 }
+        q += 2.003 * d
+        if q >= 1.0 { q -= 1.0 }
+        q2 += 1.996 * d
+        if q2 >= 1.0 { q2 -= 1.0 }
+        if i % 32 == 0 { lp.set_params(260.0 + 1300.0 * std.f32.exp(-s / 0.09), 1.1) }
+        if i >= n.len { env *= rel }
+        let a = std.num.min(1.0, s / 0.004)
+        let mid = lp.step(.LowPass, saw(q, 2.003 * d) + saw(q2, 1.996 * d))
+        let y = (std.f32.tanh(1.5 * std.f32.sin(TAU * p)) * 0.62 + std.f32.tanh(mid * 1.4) * 0.24) * env * a * n.vel
+        put(mut b, n.at + i, y, y)
+    }
+}
+
+pub fn kick(mut b: audio.Buffer, at: u64, vel: f32, mut rng: Rng) {
+    let p: f32 = 0.0
+    for i in 0..frames(0.34) {
+        let s = i.to_f32() / SR
+        let f = 47.0 + 150.0 * std.f32.exp(-s / 0.022) + 900.0 * std.f32.exp(-s / 0.0035)
+        p += f / SR
+        if p >= 1.0 { p -= 1.0 }
+        let a = std.num.min(1.0, s / 0.0008) * std.f32.exp(-s / 0.13) * std.num.min(1.0, (0.34 - s) / 0.03)
+        let y = (std.f32.tanh(2.6 * std.f32.sin(TAU * p) * a) * 0.9 + rng.bi() * 0.22 * std.f32.exp(-s / 0.003)) * vel
+        put(mut b, at + i, y, y)
+    }
+}
+
+/// Layered snare and clap, with part of it sent to the hall.
+pub fn snare(mut b: audio.Buffer, mut send: audio.Buffer, at: u64, vel: f32, mut rng: Rng) {
+    let hl = audio.CytomicSvf.new(1300.0, 0.7)
+    let hr = audio.CytomicSvf.new(1300.0, 0.7)
+    let p: f32 = 0.0
+    for i in 0..frames(0.4) {
+        let s = i.to_f32() / SR
+        p += (185.0 + 120.0 * std.f32.exp(-s / 0.012)) / SR
+        if p >= 1.0 { p -= 1.0 }
+        let tone = std.f32.sin(TAU * p) * std.f32.exp(-s / 0.07) * 0.75
+        let burst = if s < 0.011 { std.f32.exp(-s / 0.004) } else if s < 0.022 { std.f32.exp(-(s - 0.011) / 0.004) } else { std.f32.exp(-(s - 0.022) / 0.095) }
+        let c = rng.bi() * 0.6
+        let l = hl.step(.HighPass, c + rng.bi() * 0.5) * burst
+        let r = hr.step(.HighPass, c + rng.bi() * 0.5) * burst
+        let yl = std.f32.tanh((tone + l * 0.9) * 1.6) * 0.62 * vel
+        let yr = std.f32.tanh((tone + r * 0.9) * 1.6) * 0.62 * vel
+        put(mut b, at + i, yl, yr)
+        put(mut send, at + i, yl * 0.22, yr * 0.22)
+    }
+}
+
+/// Filtered noise hit: hats, shakers and crashes differ only in cutoff and decay.
+pub fn noise_hit(mut b: audio.Buffer, at: u64, vel: f32, pan: f32, hp: f32, tau: f32, mut rng: Rng) {
+    let fl = audio.CytomicSvf.new(hp, 0.9)
+    let fr = audio.CytomicSvf.new(hp, 0.9)
+    let (pl, pr) = audio.equal_power_pan(pan)
+    let d = decay(tau)
+    let e = vel
+    for i in 0..frames(tau * 6.0) {
+        let c = rng.bi()
+        put(mut b, at + i, fl.step(.HighPass, c * 0.6 + rng.bi() * 0.5) * e * pl, fr.step(.HighPass, c * 0.6 + rng.bi() * 0.5) * e * pr)
+        e *= d
+    }
+}
+
+/// Felt piano from decaying, slightly inharmonic partials.
+pub fn piano(mut b: audio.Buffer, mut send: audio.Buffer, n: Note, mut rng: Rng) {
+    let f = audio.midi_to_hz(n.midi)
+    let total = frames(2.6)
+    let (pl, pr) = audio.equal_power_pan(n.pan)
+    for k in 1u64..11 {
+        let kf = k.to_f32()
+        let hz = f * kf * std.f32.sqrt(1.0 + 0.0004 * kf * kf)
+        if hz < 15000.0 {
+            let amp = n.vel * std.f32.pow(kf, -1.15 - 0.7 * (1.0 - n.vel)) * (if k % 7 == 0 { 0.3 } else { 1.0 }) * 0.5
+            let tau = 1.5 * std.f32.sqrt(261.0 / f) / std.f32.pow(kf, 0.75)
+            for side in 0u64..2 {
+                let w = TAU * hz * (if side == 0 { 0.9996 } else { 1.0005 }) / SR
+                let (ws, wc) = std.f32.sin_cos(w)
+                let (s0, c0) = std.f32.sin_cos(TAU * rng.uni())
+                let x = c0
+                let y = s0
+                for i in 0..total {
+                    let s = i.to_f32() / SR
+                    let nx = x * wc - y * ws
+                    y = x * ws + y * wc
+                    x = nx
+                    if i % 64 == 0 {
+                        let want = amp * std.f32.exp(-s / tau) * std.num.min(1.0, (2.6 - s) / 0.4)
+                        let m = std.f32.sqrt(x * x + y * y)
+                        x *= want / m
+                        y *= want / m
+                    }
+                    let e = y * std.num.min(1.0, s / 0.003)
+                    let l = if side == 0 { e * pl } else { e * pl * 0.5 }
+                    let r = if side == 1 { e * pr } else { e * pr * 0.5 }
+                    put(mut b, n.at + i, l, r)
+                    put(mut send, n.at + i, l * 0.3, r * 0.3)
+                }
+            }
+        }
+    }
+    let lp: f32 = 0.0
+    for i in 0..frames(0.03) {
+        lp += 0.15 * (rng.bi() - lp)
+        let y = lp * 0.5 * n.vel * std.f32.exp(-(i.to_f32() / SR) / 0.007)
+        put(mut b, n.at + i, y, y)
+    }
+}
+
+/// Karplus-Strong string with a bright pick: the koto-like line.
+pub fn koto(mut b: audio.Buffer, mut echo: audio.Buffer, n: Note, mut rng: Rng) {
+    let period = SR / audio.midi_to_hz(n.midi) - 0.5
+    let len = period.to_u64()
+    let frac = period - len.to_f32()
+    let ring: Vec<f32> = []
+    for _i in 0..len + 1 { ring.push(rng.bi()) }
+    let pick = len / 7 + 1
+    let exc: Vec<f32> = []
+    for i in 0..len + 1 { exc.push(ring[i] - ring[(i + pick) % (len + 1)]) }
+    let (pl, pr) = audio.equal_power_pan(n.pan)
+    let h: u64 = 0
+    let prev: f32 = 0.0
+    let m = len + 1
+    for i in 0..frames(1.4) {
+        let a = exc[h]
+        let nxt = exc[(h + 1) % m]
+        let y = a * (1.0 - frac) + nxt * frac
+        exc[h] = (y * 0.56 + prev * 0.44) * 0.996
+        prev = y
+        h = (h + 1) % m
+        let g = y * n.vel * 0.55 * std.num.min(1.0, (1.4 - i.to_f32() / SR) / 0.2)
+        put(mut b, n.at + i, g * pl, g * pr)
+        put(mut echo, n.at + i, g * pl * 0.4, g * pr * 0.4)
+    }
+}
+
+/// Glassy FM bell for the sparkling sixteenth-note arpeggio.
+pub fn bell(mut b: audio.Buffer, mut echo: audio.Buffer, n: Note) {
+    let w = TAU * audio.midi_to_hz(n.midi) / SR
+    let (pl, pr) = audio.equal_power_pan(n.pan)
+    for i in 0..frames(0.5) {
+        let t = i.to_f32()
+        let s = t / SR
+        let e = std.f32.exp(-s / 0.1) * std.num.min(1.0, s / 0.001) * n.vel
+        let y = std.f32.sin(w * t + 1.9 * std.f32.exp(-s / 0.05) * std.f32.sin(w * 3.0 * t)) * e
+        put(mut b, n.at + i, y * pl, y * pr)
+        put(mut echo, n.at + i, y * pl * 0.35, y * pr * 0.35)
+    }
+}
+
+priv fn formants(v: u64) -> [f32; 3] {
+    match v % 5 {
+        0 => [980.0, 1500.0, 3300.0]
+        1 => [380.0, 2700.0, 3700.0]
+        2 => [420.0, 1150.0, 2900.0]
+        3 => [620.0, 2250.0, 3200.0]
+        _ => [600.0, 1050.0, 3000.0]
+    }
+}
+
+/// Wordless vocal chop: a glottal saw through three moving formants.
+pub fn chop(mut b: audio.Buffer, mut echo: audio.Buffer, n: Note, from: u64, to: u64, slide: f32, mut rng: Rng) {
+    let f0 = formants(from)
+    let f1 = formants(to)
+    let gains: [f32; 3] = [1.0, 0.75, 0.42]
+    let a = audio.CytomicSvf.new(f0[0], 7.0)
+    let c = audio.CytomicSvf.new(f0[1], 9.0)
+    let d = audio.CytomicSvf.new(f0[2], 9.0)
+    let base = audio.midi_to_hz(n.midi) / SR
+    let p: f32 = rng.uni()
+    let p2: f32 = rng.uni()
+    let inc = base
+    let rel = decay(0.035)
+    let env: f32 = 1.0
+    let (pl, pr) = audio.equal_power_pan(n.pan)
+    for i in 0..n.len + frames(0.2) {
+        let s = i.to_f32() / SR
+        if i % 32 == 0 {
+            let x = std.num.min(1.0, s / 0.11)
+            a.set_params(f0[0] + (f1[0] - f0[0]) * x, 7.0)
+            c.set_params(f0[1] + (f1[1] - f0[1]) * x, 9.0)
+            d.set_params(f0[2] + (f1[2] - f0[2]) * x, 9.0)
+            let vib = if s > 0.15 { 0.22 * std.f32.sin(TAU * 5.8 * s) } else { 0.0 }
+            inc = base * std.f32.exp2((-slide * std.f32.exp(-s / 0.03) + vib) / 12.0)
+        }
+        p += inc
+        if p >= 1.0 { p -= 1.0 }
+        p2 += inc * 1.007
+        if p2 >= 1.0 { p2 -= 1.0 }
+        let src = saw(p, inc) * 0.7 + saw(p2, inc * 1.007) * 0.45 + rng.bi() * 0.12
+        if i >= n.len { env *= rel }
+        let y = a.step(.BandPass, src) * gains[0] + c.step(.BandPass, src) * gains[1] + d.step(.BandPass, src) * gains[2]
+        let g = std.f32.tanh(y * 0.5) * env * std.num.min(1.0, s / 0.007) * n.vel
+        put(mut b, n.at + i, g * pl, g * pr)
+        put(mut echo, n.at + i, g * pl * 0.42, g * pr * 0.42)
+    }
+}
+
+/// Noise sweep between two cutoffs; rising into a drop or falling after it.
+pub fn sweep(mut b: audio.Buffer, at: u64, len: u64, f0: f32, f1: f32, vel: f32, rising: bool, mut rng: Rng) {
+    let fl = audio.CytomicSvf.new(f0, 2.0)
+    let fr = audio.CytomicSvf.new(f0, 2.0)
+    for i in 0..len {
+        let x = i.to_f32() / len.to_f32()
+        if i % 32 == 0 {
+            let c = f0 * std.f32.pow(f1 / f0, x)
+            fl.set_params(c, 2.0)
+            fr.set_params(c, 2.0)
+        }
+        let e = (if rising { x * x } else { (1.0 - x) * (1.0 - x) }) * vel
+        put(mut b, at + i, fl.step(.BandPass, rng.bi()) * e, fr.step(.BandPass, rng.bi()) * e)
+    }
+}

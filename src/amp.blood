@@ -1,0 +1,53 @@
+namespace bgm
+
+/// Snarling bass: detuned saws, a rhythmic filter and hard drive. `rate` is wobbles per second.
+pub fn growl(mut b: audio.Buffer, n: Note, rate: f32) {
+    let f = audio.midi_to_hz(n.midi) / SR
+    let ph: [f32; 3] = [0.0, 0.33, 0.7]
+    let det: [f32; 3] = [0.994, 1.0, 1.007]
+    let bp = audio.CytomicSvf.new(500.0, 2.5)
+    let lp = audio.CytomicSvf.new(5200.0, 0.8)
+    let sub: f32 = 0.0
+    let rel = decay(0.015)
+    let env: f32 = 1.0
+    for i in 0..n.len + frames(0.09) {
+        let s = i.to_f32() / SR
+        if i % 32 == 0 {
+            let w = 0.5 - 0.5 * std.f32.cos(TAU * rate * s)
+            bp.set_params(260.0 * std.f32.exp2(w * 3.2), 2.5)
+        }
+        let x: f32 = 0.0
+        for v in 0u64..3 {
+            let d = f * 2.0 * det[v]
+            let p = ph[v] + d
+            if p >= 1.0 { p -= 1.0 }
+            ph[v] = p
+            x += saw(p, d) * 0.4
+        }
+        sub += f
+        if sub >= 1.0 { sub -= 1.0 }
+        if i >= n.len { env *= rel }
+        let m = lp.step(.LowPass, std.f32.tanh((bp.step(.BandPass, x) * 1.6 + x * 0.25) * 3.0))
+        let y = (m * 0.42 + std.f32.sin(TAU * sub) * 0.5) * env * std.num.min(1.0, s / 0.003) * n.vel
+        put(mut b, n.at + i, y, y)
+    }
+}
+
+/// Pulse-wave game-console voice.
+pub fn chip(mut b: audio.Buffer, mut echo: audio.Buffer, n: Note, duty: f32, tau: f32) {
+    let d = audio.midi_to_hz(n.midi) / SR
+    let p: f32 = 0.0
+    let (pl, pr) = audio.equal_power_pan(n.pan)
+    let env = n.vel
+    let fall = decay(tau)
+    let rel = decay(0.006)
+    for i in 0..n.len + frames(0.03) {
+        p += d
+        if p >= 1.0 { p -= 1.0 }
+        let q = if p + duty >= 1.0 { p + duty - 1.0 } else { p + duty }
+        env *= if i >= n.len { rel } else { fall }
+        let y = (saw(p, d) - saw(q, d)) * 0.5 * env * std.num.min(1.0, i.to_f32() / 60.0)
+        put(mut b, n.at + i, y * pl, y * pr)
+        put(mut echo, n.at + i, y * pl * 0.25, y * pr * 0.25)
+    }
+}

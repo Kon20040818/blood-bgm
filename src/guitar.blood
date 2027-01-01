@@ -1,0 +1,189 @@
+namespace bgm
+
+/// Biquad filter (RBJ cookbook shapes) with known gain at every frequency.
+@derive(Copy)
+pub struct Biquad { b0: f32, b1: f32, b2: f32, a1: f32, a2: f32, z1: f32 = 0.0, z2: f32 = 0.0 }
+
+pub fn Biquad.peak(hz: f32, q: f32, db: f32, sr: f32) -> Biquad {
+    let a = std.f32.pow(10.0, db / 40.0)
+    let (s, c) = std.f32.sin_cos(TAU * hz / sr)
+    let al = s / (2.0 * q)
+    let n = 1.0 / (1.0 + al / a)
+    Biquad { b0: (1.0 + al * a) * n, b1: -2.0 * c * n, b2: (1.0 - al * a) * n, a1: -2.0 * c * n, a2: (1.0 - al / a) * n }
+}
+
+pub fn Biquad.low(hz: f32, q: f32, sr: f32) -> Biquad {
+    let (s, c) = std.f32.sin_cos(TAU * hz / sr)
+    let al = s / (2.0 * q)
+    let n = 1.0 / (1.0 + al)
+    Biquad { b0: (1.0 - c) * 0.5 * n, b1: (1.0 - c) * n, b2: (1.0 - c) * 0.5 * n, a1: -2.0 * c * n, a2: (1.0 - al) * n }
+}
+
+pub fn Biquad.high(hz: f32, q: f32, sr: f32) -> Biquad {
+    let (s, c) = std.f32.sin_cos(TAU * hz / sr)
+    let al = s / (2.0 * q)
+    let n = 1.0 / (1.0 + al)
+    Biquad { b0: (1.0 + c) * 0.5 * n, b1: -(1.0 + c) * n, b2: (1.0 + c) * 0.5 * n, a1: -2.0 * c * n, a2: (1.0 - al) * n }
+}
+
+@inline
+pub fn Biquad.step(mut f: Biquad, x: f32) -> f32 {
+    let y = f.b0 * x + f.z1
+    f.z1 = f.b1 * x - f.a1 * y + f.z2
+    f.z2 = f.b2 * x - f.a2 * y
+    y
+}
+
+/// Recorded notes of a real electric guitar, plugged straight in with no amp.
+pub struct Strings { pub data: Vec<f32>, pub table: Vec<(u64, u64, f32)> }
+
+pub fn load_strings(path: str) -> Strings needs { std.sys.Fs } fails { std.sys.IoError, audio.Error } {
+    let clip = audio.decode_wav_mono(std.sys.Fs.read(path)?)?
+    Strings { data: clip.samples, table: guitar_table() }
+}
+
+pub struct Play {
+    /// Palm mute: a tight chug instead of an open ring.
+    pub mute: bool = false
+    pub slide: f32 = 0.0
+    pub vib: f32 = 0.0
+    /// Which of the recorded takes to use; overdubs pass different numbers.
+    pub take: u64 = 0
+}
+
+/// Plays one recorded note at any pitch, bending the playback speed for slides and vibrato.
+pub fn pluck_string(mut di: Vec<f32>, g: Strings, n: Note, p: Play) {
+    let near: f32 = 1000.0
+    for row in g.table {
+        let d = (row.2 - n.midi).abs()
+        if d < near { near = d }
+    }
+    // All takes of the nearest recorded pitch lie within a few cents of each other.
+    let pool: Vec<u64> = []
+    for i in 0..g.table.len() { if (g.table[i].2 - n.midi).abs() < near + 0.3 { pool.push(i) } }
+    let (start, size, pitch) = g.table[pool[p.take % pool.len()]]
+    let total = di.len()
+    let pos: f64 = 1.0
+    let rate: f64 = 1.0
+    let env: f32 = 1.0
+    let rel = decay(0.011)
+    let dull = Biquad.low(2400.0, 0.7, SR)
+    let dull2 = Biquad.low(1500.0, 0.6, SR)
+    for i in 0..n.len + frames(0.06) {
+        let s = i.to_f32() / SR
+        if i % 32 == 0 {
+            let late = std.num.min(1.0, std.num.max(0.0, (s - 0.13) * 5.0))
+            let st = n.midi - pitch - p.slide * std.f32.exp(-s / 0.03) + p.vib * late * std.f32.sin(TAU * 5.6 * s)
+            rate = (std.f32.exp2(st / 12.0) * TAKE_RATE / SR).to_f64()
+        }
+        let k = pos.to_u64()
+        if k + 3 >= size { break }
+        let f = (pos - k.to_f64()).to_f32()
+        let b = start + k
+        let y0 = g.data[b - (if b > start { 1u64 } else { 0u64 })]
+        let y1 = g.data[b]
+        let y2 = g.data[b + 1]
+        let y3 = g.data[b + 2]
+        // Cubic interpolation keeps the top end that linear reading would dull.
+        let c1 = 0.5 * (y2 - y0)
+        let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3
+        let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2)
+        let y = ((c3 * f + c2) * f + c1) * f + y1
+        if p.mute {
+            // The palm swallows the treble at once and the body soon after; the pick remains.
+            let d1 = dull.step(y)
+            let d2 = dull2.step(d1)
+            y = (d1 * std.f32.exp(-s / 0.022) + d2 * 1.5 * std.f32.exp(-s / 0.075)) * 1.25
+        }
+        if i >= n.len { env *= rel }
+        pos += rate
+        let o = (n.at + i) % total
+        di[o] = di[o] + y * env * n.vel
+    }
+}
+
+/// Root, fifth (or flat fifth) and octave, struck a few milliseconds apart.
+pub fn power_chord(mut di: Vec<f32>, g: Strings, n: Note, fifth: i32, mute: bool, up: bool, take: u64, mut rng: Rng) {
+    let iv = [0.0f32, fifth.to_f32(), 12.0]
+    for k in 0u64..3 {
+        let order = if up { 2 - k } else { k }
+        let gap: u64 = if mute { 50 } else { 150 }
+        let v = n.vel * [1.0f32, 0.9, 0.75][k] * (0.9 + 0.2 * rng.uni())
+        pluck_string(mut di, g, Note { at: n.at + order * gap, len: n.len, midi: n.midi + iv[k], vel: v }, Play { mute, take })
+    }
+}
+
+pub struct AmpTone {
+    pub gain: f32 = 26.0
+    /// Low cut before the distortion: higher is tighter.
+    pub tight: f32 = 82.0
+    pub mids: f32 = -2.0
+    pub presence: f32 = 5.0
+    pub level: f32 = 1.0
+    pub pan: f32 = 0.0
+    pub send: f32 = 0.06
+}
+
+/// Runs a whole clean track through one amplifier: boost, three tube-like stages at four times
+/// the sample rate, tone controls, then a miked speaker cabinet.
+pub fn amplify(di: Vec<f32>, mut b: audio.Buffer, mut send: audio.Buffer, t: AmpTone) {
+    let n = di.len()
+    let hi = SR * 4.0
+    let cut = Biquad.high(t.tight, 0.7, SR)
+    let push = Biquad.peak(900.0, 0.6, 4.5, SR)
+    let pickup = Biquad.low(5200.0, 1.3, SR)
+    let c1 = Biquad.high(70.0, 0.7, hi)
+    let t1 = Biquad.low(7200.0, 0.7, hi)
+    let c2 = Biquad.high(55.0, 0.7, hi)
+    let d1 = Biquad.low(9000.0, 0.54, hi)
+    let d2 = Biquad.low(9000.0, 1.31, hi)
+    let low_cut = Biquad.high(62.0, 0.8, SR)
+    let thump = Biquad.peak(118.0, 0.9, 11.0, SR)
+    let box = Biquad.peak(430.0, 0.9, t.mids - 2.0, SR)
+    let bark = Biquad.peak(1100.0, 0.8, -1.0, SR)
+    let edge = Biquad.peak(3800.0, 0.8, t.presence + 2.0, SR)
+    let s1 = Biquad.low(8600.0, 0.6, SR)
+    let s2 = Biquad.low(7800.0, 1.1, SR)
+    let (pl, pr) = audio.equal_power_pan(t.pan)
+    let ring: [f32; 128] = [0.0; 128]
+    let last: f32 = 0.0
+    let sag: f32 = 0.0
+    let warm = if n > 24000 { n - 24000 } else { 0u64 }
+    for pass in 0u64..2 {
+        let from = if pass == 0 { warm } else { 0u64 }
+        for i in from..n {
+            let x = pickup.step(push.step(cut.step(di[i])))
+            // Power-supply sag: loud playing pulls the gain down a little, then it recovers.
+            let mag = x.abs()
+            sag += (if mag > sag { 0.004 } else { 0.00012 }) * (mag - sag)
+            let g = t.gain / (1.0 + 1.2 * sag)
+            let y: f32 = 0.0
+            for k in 1u64..5 {
+                let u = last + (x - last) * k.to_f32() * 0.25
+                let a = std.f32.tanh(u * g + 0.12) - 0.1194
+                let e = t1.step(c1.step(a))
+                let f = std.f32.tanh(e * 4.5 - 0.15) + 0.1489
+                let h = std.f32.tanh(c2.step(f) * 1.5)
+                y = d2.step(d1.step(h))
+            }
+            last = x
+            let z = edge.step(bark.step(box.step(thump.step(low_cut.step(y)))))
+            let w = s2.step(s1.step(z))
+            // Close microphone plus faint reflections off the cabinet and floor.
+            let h = i % 128
+            ring[h] = w
+            let m = w + 0.22 * ring[(h + 128 - 19) % 128] - 0.14 * ring[(h + 128 - 47) % 128] + 0.09 * ring[(h + 128 - 101) % 128]
+            if pass == 1 {
+                let o = m * t.level
+                put(mut b, i, o * pl, o * pr)
+                put(mut send, i, o * pl * t.send, o * pr * t.send)
+            }
+        }
+    }
+}
+
+pub fn blank(n: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(n)
+    for _i in 0..n { v.push(0.0) }
+    v
+}

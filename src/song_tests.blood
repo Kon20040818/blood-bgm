@@ -1,0 +1,87 @@
+namespace bgm
+
+test "same seed gives the same song, other seeds differ" {
+    let a = compose(7)
+    let b = compose(7)
+    assert a.bpm == b.bpm && a.tonic == b.tonic && a.stab_a == b.stab_a && a.hook[0].len() == b.hook[0].len()
+    let keys: Vec<i32> = []
+    for s in 0u64..40 { keys.push(compose(s).tonic) }
+    assert keys.filter { k => k != keys[0] }.len() > 20
+}
+
+test "every melody note fits its chord, and strong beats land on chord tones" {
+    for seed in 0u64..300 {
+        let song = compose(seed)
+        for bar in 0u64..8 {
+            let c = song.chords[bar].clone()
+            for x in song.hook[hook_at(bar)] {
+                let strong = x.step % 4 == 0
+                let m = snap(song.tonic + 12 + x.off, c, song.tonic, strong)
+                assert fits(m, c, song.tonic, strong)
+                assert m >= song.tonic && m <= song.tonic + 30
+            }
+        }
+    }
+}
+
+test "notes past the end wrap to the head" {
+    let b = audio.Buffer.silent(48000u32, 10)
+    put(mut b, 12, 0.5, 0.25)
+    assert b.samples[4] == 0.5 && b.samples[5] == 0.25
+}
+
+test "forms are 64 bars, every chord parses, grooves fill a bar" {
+    for k in 0u64..5 { assert form(k).len == 64 }
+    for st in [Style.Rock, Style.Battle, Style.Kawaii, Style.Drama] {
+        for seed in 0u64..80 {
+            let p = write_piece(seed, st)
+            for sec in 0u64..8 {
+                let want: u64 = if sec == 0 || sec == 3 { 8 } else { 16 }
+                assert p.progs[sec].len() == want
+                for h in p.progs[sec] { assert h.iv.len() >= 3 }
+            }
+            for sec in [105u8, 118, 119, 98, 99, 100, 104, 115] {
+                for v in 0u64..12 {
+                    let (k, sn, g) = groove(sec, st, v)
+                    assert k.len == 16 && sn.len == 16 && (g.len == 16 || g.len == 0)
+                }
+            }
+        }
+    }
+}
+
+test "exposed melody notes agree with the harmony and stay singable" {
+    for st in [Style.Rock, Style.Battle, Style.Kawaii, Style.Drama] {
+        for seed in 0u64..80 {
+            let p = write_piece(seed, st)
+            for sec in 0u64..8 {
+                assert p.tunes[sec].len() > 4
+                for x in p.tunes[sec] {
+                    let h = p.progs[sec][(x.at / 8) % p.progs[sec].len()].clone()
+                    let m = h.note(x.idx, p.key, x.strong)
+                    if x.strong { assert h.has(m - p.key) }
+                    assert m >= p.key - 12 && m <= p.key + 27
+                }
+            }
+        }
+    }
+}
+
+test "scales follow borrowed chords" {
+    assert parse_chord("E7").scale()[4] == 8
+    assert parse_chord("Bb").scale()[6] == 10
+    assert parse_chord("D7").scale()[3] == 6
+    assert parse_chord("Ab").scale()[5] == 8
+}
+
+test "recorded notes play at the requested pitch" {
+    let data: Vec<f32> = []
+    for i in 0u64..90000 { data.push(std.f32.sin(TAU * ((i.to_f64() * 220.0 / 48000.0) % 1.0).to_f32())) }
+    let g = Strings { data, table: [(0, 90000, 57.0)] }
+    let di = blank(48000)
+    pluck_string(mut di, g, Note { at: 0, len: 46000, midi: 64.0, vel: 1.0 }, Play {})
+    let ups: u64 = 0
+    for i in 2000u64..26000 { if di[i] <= 0.0 && di[i + 1] > 0.0 { ups += 1 } }
+    // 329.63 Hz for half a second.
+    assert ups >= 164 && ups <= 166
+}

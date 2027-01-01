@@ -1,0 +1,36 @@
+namespace bgm
+
+const GUITAR: str = "assets/guitar.wav"
+
+priv fn quit(why: str, code: u8) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(why)
+    code
+}
+
+/// Usage: bgm SEED OUT.wav [future|rock|battle|kawaii|drama]
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    if args.len() < 2 || args.len() > 3 { return quit("usage: bgm SEED OUT.wav [future|rock|battle|kawaii|drama]", 2u8) }
+    let parsed: Option<u64> = try { .Some(std.num.parse_u64(args[0])?) } catch { _ => .None }
+    let seed: u64 = 0
+    if parsed is .Some(v) { seed = v } else { return quit("SEED must be a whole number, 0 or more: ${args[0]}", 2u8) }
+    let name = if args.len() > 2 { args[2].clone() } else { "future".clone() }
+    let style: Option<Style> = if name == "rock" { .Some(Style.Rock) } else if name == "battle" { .Some(Style.Battle) } else if name == "kawaii" { .Some(Style.Kawaii) } else if name == "drama" { .Some(Style.Drama) } else { .None }
+    if style is .None && name != "future" { return quit("unknown style: $name (future, rock, battle, kawaii, drama)", 2u8) }
+
+    let strings = Strings { data: [], table: [] }
+    if name != "future" && name != "kawaii" {
+        let ok = try { strings = load_strings(GUITAR)?; true } catch { _ => false }
+        if !ok { return quit("cannot read $GUITAR: run from the project folder", 1u8) }
+    }
+    let buf = if style is .Some(st) {
+        let piece = write_piece(seed, st)
+        std.sys.Stdio.eprintln("$name seed=$seed bpm=${piece.bpm} form=${piece.form}")
+        std.sys.Stdio.eprintln("  verse  ${piece.names[1]}")
+        std.sys.Stdio.eprintln("  chorus ${piece.names[4]}")
+        render_piece(piece, st, strings)
+    } else { render(compose(seed)) }
+    let saved = try { std.sys.Fs.write(args[1], audio.encode_wav_i16(buf)?)?; true } catch { _ => false }
+    if !saved { return quit("cannot write ${args[1]}: does the folder exist?", 1u8) }
+    0u8
+}

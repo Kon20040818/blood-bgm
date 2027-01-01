@@ -1,0 +1,32 @@
+namespace bgm
+
+/// Piano with each pitch and touch rendered once, then reused.
+pub struct Keys { slots: Vec<u64>, notes: Vec<audio.Buffer> }
+
+pub fn Keys.new() -> Keys {
+    let slots: Vec<u64> = []
+    for _i in 0u64..384 { slots.push(0) }
+    Keys { slots, notes: [] }
+}
+
+pub fn Keys.play(mut k: Keys, mut b: audio.Buffer, mut send: audio.Buffer, n: Note, mut rng: Rng) {
+    let touch: u64 = if n.vel < 0.27 { 0 } else if n.vel < 0.43 { 1 } else { 2 }
+    let level = [0.2f32, 0.35, 0.52][touch]
+    let key = std.num.min(127u64, n.midi.to_u64()) * 3 + touch
+    if k.slots[key] == 0 {
+        let dry = audio.Buffer.silent(48000u32, frames(2.7))
+        let wet = audio.Buffer.silent(48000u32, frames(2.7))
+        piano(mut dry, mut wet, Note { at: 0, len: 0, midi: n.midi, vel: level }, mut rng)
+        k.notes.push(move dry)
+        k.slots[key] = k.notes.len()
+    }
+    let h = k.slots[key] - 1
+    let g = n.vel / level
+    let (pl, pr) = audio.equal_power_pan(n.pan)
+    for i in 0..k.notes[h].samples.len() / 2 {
+        let l = k.notes[h].samples[2 * i] * g * pl * 1.414
+        let r = k.notes[h].samples[2 * i + 1] * g * pr * 1.414
+        put(mut b, n.at + i, l, r)
+        put(mut send, n.at + i, l * 0.3, r * 0.3)
+    }
+}

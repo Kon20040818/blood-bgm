@@ -1,0 +1,228 @@
+namespace bgm
+
+pub const BARS: u64 = 32
+
+/// Arrangement: bars 0-7 intro, 8-15 build, 16-31 drop. The end flows back into bar 0.
+pub fn render(song: Song) -> audio.Buffer {
+    let rng = Rng.new(song.seed ^ 0xA5A5u64)
+    let step_f = SR * 15.0 / song.bpm
+    let total = (step_f * 16.0 * BARS.to_f32()).to_u64()
+    let step = step_f.to_u64()
+
+    let drums = audio.Buffer.silent(48000u32, total)
+    let low = audio.Buffer.silent(48000u32, total)
+    let music = audio.Buffer.silent(48000u32, total)
+    let front = audio.Buffer.silent(48000u32, total)
+    let send = audio.Buffer.silent(48000u32, total)
+    let echo = audio.Buffer.silent(48000u32, total)
+    let kicks: Vec<u64> = []
+    let tonic = song.tonic
+
+    for bar in 0..BARS {
+        let c = song.chords[bar % 8].clone()
+        let root = 31 + pc(tonic + c.root - 31)
+        let mid = voicing(c, tonic, 57)
+        let cells = song.hook[hook_at(bar)].clone()
+        let drop = bar >= 16
+        let build = bar >= 8 && bar < 16
+        let last = bar == 15
+
+        // --- Intro and build: piano, pad, koto ---
+        if !drop && !last {
+            let soft: f32 = if build { 0.30 } else { 0.42 }
+            piano(mut front, mut send, Note { at: at(step_f, bar, 0.0), len: 0, midi: (root + 12).to_f32(), vel: soft, pan: -0.15 }, mut rng)
+            let order = [0u64, 2, 1, 3, 2, 1]
+            let spots: [f32; 6] = [0.0, 3.0, 6.0, 8.0, 11.0, 14.0]
+            for k in 0u64..6 {
+                let m = mid[order[k] % mid.len()] + (if k >= 3 { 12 } else { 0 })
+                let v = soft * (0.62 + 0.25 * rng.uni())
+                piano(mut front, mut send, Note { at: at(step_f, bar, spots[k]) + rng.below(260), len: 0, midi: m.to_f32(), vel: v, pan: -0.3 + 0.12 * k.to_f32() }, mut rng)
+            }
+            for m in mid {
+                let open: f32 = if build { 700.0 + 620.0 * (bar - 8).to_f32() } else { 420.0 + 45.0 * bar.to_f32() }
+                let v: f32 = if build { 0.05 } else { 0.06 }
+                supersaw(mut music, Note { at: at(step_f, bar, 0.0), len: step * 15, midi: m.to_f32(), vel: v }, SawTone { cut0: open, cut1: open * 1.5, cut_s: 1.0, atk_s: 0.18, rel_s: 0.25, detune: 15.0 }, mut rng)
+            }
+        }
+        if bar >= 2 && bar < 8 {
+            for x in cells {
+                let m = snap(tonic + 12 + x.off, c, tonic, x.step % 4 == 0)
+                koto(mut front, mut echo, Note { at: at(step_f, bar, x.step.to_f32()), len: 0, midi: m.to_f32(), vel: 0.26 + 0.1 * rng.uni(), pan: 0.25 }, mut rng)
+            }
+        }
+
+        // --- Build: hook teased by the voice, roll and riser ---
+        if build && !last {
+            for x in cells {
+                let m = snap(tonic + 12 + x.off, c, tonic, x.step % 4 == 0)
+                chop(mut front, mut echo, Note { at: at(step_f, bar, x.step.to_f32()), len: step * x.len * 7 / 10, midi: m.to_f32(), vel: 0.26, pan: 0.1 }, x.step, x.step + 2, 2.0, mut rng)
+            }
+            let every: u64 = if bar < 12 { 8 } else if bar < 14 { 4 } else { 2 }
+            for s in 0u64..16 {
+                if s % every == (if bar < 12 { 4u64 } else { 0u64 }) {
+                    snare(mut drums, mut send, at(step_f, bar, s.to_f32()), 0.28 + 0.045 * (bar - 8).to_f32(), mut rng)
+                }
+            }
+        }
+        if bar >= 4 && bar < 15 {
+            for s in 0u64..16 {
+                if s % 4 == 2 { noise_hit(mut drums, at(step_f, bar, s.to_f32()), 0.11, 0.2, 7500.0, 0.03, mut rng) }
+                if build && s % 2 == 0 { noise_hit(mut drums, at(step_f, bar, s.to_f32()), 0.06, -0.25, 9000.0, 0.015, mut rng) }
+            }
+        }
+        if bar >= 8 && bar < 14 {
+            for s in [0.0f32, 8.0] {
+                kick(mut drums, at(step_f, bar, s), 0.5, mut rng)
+                kicks.push(at(step_f, bar, s))
+            }
+        }
+        if last {
+            for s in 0u64..16 {
+                if s < 10 { snare(mut drums, mut send, at(step_f, bar, s.to_f32()), 0.45 + 0.03 * s.to_f32(), mut rng) }
+            }
+            for m in mid {
+                supersaw(mut music, Note { at: at(step_f, bar, 0.0), len: step * 11, midi: m.to_f32(), vel: 0.075 }, SawTone { cut0: 5000.0, cut1: 11000.0, cut_s: 0.6, detune: 24.0 }, mut rng)
+            }
+            // The gap before the drop belongs to the voice alone.
+            let call = [12.0f32, 13.0, 14.0]
+            for k in 0u64..3 {
+                let m = snap(tonic + 14 + 3 * k.to_i32(), c, tonic, true)
+                chop(mut front, mut echo, Note { at: at(step_f, bar, call[k]), len: step * 7 / 10, midi: m.to_f32(), vel: 0.42, pan: 0.0 }, k, k + 1, 3.0, mut rng)
+            }
+        }
+
+        // --- Drop ---
+        if drop {
+            let second = bar >= 24
+            let pat = if bar % 2 == 0 { song.stab_a.clone() } else { song.stab_b.clone() }
+            let kp = if bar % 2 == 0 { song.kick_a.clone() } else { song.kick_b.clone() }
+            for s in 0u64..16 {
+                let t = at(step_f, bar, s.to_f32())
+                if pat.byte(s) == 'x' {
+                    let e = s + 1
+                    while e < 16 && pat.byte(e) != 'x' { e += 1 }
+                    let len = step * (e - s) * 86 / 100
+                    let acc: f32 = if s == 0 { 1.0 } else { 0.86 }
+                    for m in mid {
+                        supersaw(mut music, Note { at: t, len, midi: m.to_f32(), vel: 0.105 * acc }, SawTone { glide: 0.5, cut0: 15000.0, cut1: 8500.0 }, mut rng)
+                        supersaw(mut music, Note { at: t, len, midi: (m + 12).to_f32(), vel: 0.05 * acc }, SawTone { detune: 28.0, cut0: 17000.0, cut1: 12000.0 }, mut rng)
+                    }
+                    supersaw(mut music, Note { at: t, len, midi: (root + 12).to_f32(), vel: 0.1 * acc }, SawTone { width: 0.5, cut0: 5000.0, cut1: 1800.0 }, mut rng)
+                    let up = if s == 14 { 12 } else { 0 }
+                    bass(mut low, Note { at: t, len, midi: (root + up).to_f32(), vel: 0.62 })
+                }
+                if kp.byte(s) == 'x' {
+                    kick(mut drums, t, 0.95, mut rng)
+                    kicks.push(t)
+                }
+                if s == 8 { snare(mut drums, mut send, t, 0.95, mut rng) }
+                let hv: f32 = if s % 4 == 0 { 0.24 } else if s % 2 == 0 { 0.17 } else { 0.11 }
+                if second || s % 2 == 0 { noise_hit(mut drums, t, hv, 0.18, 8200.0, 0.022, mut rng) }
+                if s % 8 == 6 { noise_hit(mut drums, t, 0.12, -0.2, 6800.0, 0.09, mut rng) }
+                // Sparkle arpeggio across two octaves of the chord.
+                if second || s % 4 == 2 {
+                    let m = mid[(s * 3 + bar) % mid.len()] + 24 + (if s % 3 == 0 { 12 } else { 0 })
+                    bell(mut front, mut echo, Note { at: t, len: 0, midi: m.to_f32(), vel: 0.055, pan: if s % 2 == 0 { -0.6 } else { 0.6 } })
+                }
+            }
+            if bar % 4 == 3 {
+                // Triplet hat roll closes each phrase.
+                for k in 0u64..6 { noise_hit(mut drums, at(step_f, bar, 12.0 + k.to_f32() * 0.6667), 0.07 + 0.018 * k.to_f32(), 0.3 - 0.1 * k.to_f32(), 8800.0, 0.018, mut rng) }
+            }
+            for x in cells {
+                let m = snap(tonic + 12 + x.off, c, tonic, x.step % 4 == 0)
+                let t = at(step_f, bar, x.step.to_f32())
+                let len = step * x.len
+                if second {
+                    supersaw(mut front, Note { at: t, len: len * 9 / 10, midi: (m + 12).to_f32(), vel: 0.25 }, SawTone { detune: 11.0, width: 0.6, glide: 2.0, cut0: 13000.0, cut1: 8000.0, vib: 0.18, rel_s: 0.05 }, mut rng)
+                    supersaw(mut echo, Note { at: t, len: len * 9 / 10, midi: (m + 12).to_f32(), vel: 0.08 }, SawTone { detune: 11.0, cut0: 6000.0, cut1: 4000.0 }, mut rng)
+                }
+                // Long notes are cut in two and the second half jumps an octave.
+                let parts: u64 = if x.len >= 3 { 2 } else { 1 }
+                for k in 0..parts {
+                    let hi = if k == 1 && x.step % 3 == 0 { 12 } else { 0 }
+                    let v: f32 = if second { 0.40 } else { 0.62 }
+                    chop(mut front, mut echo, Note { at: t + k * len / parts, len: len * 72 / (100 * parts), midi: (m + hi).to_f32(), vel: v, pan: if k == 0 { 0.0 } else { 0.3 } }, x.step + k, x.step + k + bar, 2.5, mut rng)
+                }
+            }
+            if bar == 23 || bar == 31 {
+                for k in 0u64..4 { snare(mut drums, mut send, at(step_f, bar, 12.0 + k.to_f32()), 0.45 + 0.12 * k.to_f32(), mut rng) }
+            }
+        }
+    }
+
+    // --- Transitions ---
+    sweep(mut front, at(step_f, 12, 0.0), at(step_f, 15, 12.0) - at(step_f, 12, 0.0), 350.0, 9500.0, 0.32, true, mut rng)
+    sweep(mut front, at(step_f, 22, 0.0), at(step_f, 24, 0.0) - at(step_f, 22, 0.0), 500.0, 9000.0, 0.16, true, mut rng)
+    sweep(mut front, at(step_f, 16, 0.0), at(step_f, 18, 0.0) - at(step_f, 16, 0.0), 8000.0, 500.0, 0.16, false, mut rng)
+    for b in [0u64, 8, 16, 24] {
+        let v: f32 = if b >= 16 { 0.24 } else { 0.07 }
+        noise_hit(mut drums, at(step_f, b, 0.0), v, 0.0, 4800.0, 0.55, mut rng)
+        noise_hit(mut send, at(step_f, b, 0.0), v * 0.35, 0.0, 3000.0, 0.3, mut rng)
+    }
+    stutter(mut music, at(step_f, 19, 12.0), step / 2, 8)
+    stutter(mut music, at(step_f, 27, 12.0), step * 2 / 3, 6)
+    stutter(mut front, at(step_f, 23, 12.0), step / 2, 8)
+    tape_stop(mut music, at(step_f, 31, 8.0), total - at(step_f, 31, 8.0))
+    // The stopped tape leaves silence, so tails already folded into bar 0 must fade in.
+    for i in 0u64..2400 {
+        let e = i.to_f32() / 2400.0
+        music.samples[2 * i] = music.samples[2 * i] * e
+        music.samples[2 * i + 1] = music.samples[2 * i + 1] * e
+    }
+
+    mixdown(drums, low, music, front, mut send, echo, kicks, step * 3, Balance {})
+}
+
+/// How one style sits in the mix.
+pub struct Balance {
+    pub drums: f32 = 0.9
+    pub low: f32 = 0.6
+    pub music: f32 = 1.5
+    pub front: f32 = 1.0
+    /// Level into the soft clip, and where chords and guitars give way to the bass.
+    pub trim: f32 = 0.62
+    pub music_hp: f32 = 130.0
+    pub wet: f32 = 1.5
+    pub duck: f32 = 0.86
+    pub duck_s: f32 = 0.26
+}
+
+/// Shared final stage: pump, echo and hall, tone, soft clip and loop-safe mastering.
+pub fn mixdown(drums: audio.Buffer, low: audio.Buffer, music: audio.Buffer, front: audio.Buffer, mut send: audio.Buffer, echo: audio.Buffer, kicks: Vec<u64>, delay: u64, m: Balance) -> audio.Buffer {
+    let total = drums.samples.len() / 2
+    // --- Mix: everything melodic breathes around the kick ---
+    let duck = duck_curve(total, kicks, m.duck_s, m.duck)
+    for i in 0..total {
+        for k in 0u64..2 {
+            let j = 2 * i + k
+            send.samples[j] = send.samples[j] + (music.samples[j] * 0.10 + front.samples[j] * 0.13)
+        }
+    }
+    let wet = space(send, echo, delay)
+    let hp_l = audio.Hp4.new(m.music_hp)
+    let hp_r = audio.Hp4.new(m.music_hp)
+    let out = audio.Buffer.silent(48000u32, total)
+    for i in 0..total {
+        let g = duck[i]
+        let soft = 0.45 + 0.55 * g
+        let ml = hp_l.step(music.samples[2 * i])
+        let mr = hp_r.step(music.samples[2 * i + 1])
+        let l = drums.samples[2 * i] * m.drums + low.samples[2 * i] * g * m.low + ml * g * m.music + front.samples[2 * i] * m.front * soft + wet.samples[2 * i] * m.wet * soft
+        let r = drums.samples[2 * i + 1] * m.drums + low.samples[2 * i + 1] * g * m.low + mr * g * m.music + front.samples[2 * i + 1] * m.front * soft + wet.samples[2 * i + 1] * m.wet * soft
+        out.samples[2 * i] = l
+        out.samples[2 * i + 1] = r
+    }
+    // High shelf for air, then a soft clip: clean at low level, rounding only the tallest peaks.
+    let sl: f32 = 0.0
+    let sr: f32 = 0.0
+    for i in 0..total {
+        let l = out.samples[2 * i]
+        let r = out.samples[2 * i + 1]
+        sl += 0.42 * (l - sl)
+        sr += 0.42 * (r - sr)
+        out.samples[2 * i] = std.f32.tanh((l + 0.6 * (l - sl)) * m.trim)
+        out.samples[2 * i + 1] = std.f32.tanh((r + 0.6 * (r - sr)) * m.trim)
+    }
+    audio.master_loop(out, -10.5, -1.0, 250.0)
+}
