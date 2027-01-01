@@ -20,6 +20,16 @@ out/bgm 7 out/rock7.wav rock
 
 試聴用のファイルは、どれも番号1の曲です。`future` は約53秒、ほかは約80〜95秒です。終わりの余韻が頭につながるので、そのままループできます。
 
+## ダウンロード（Windows）
+
+[Releases](https://github.com/Kon20040818/blood-bgm/releases/latest) のzipを展開し、そのフォルダで実行します。ビルドは不要です。
+
+```
+bgm.exe 7 rock7.wav rock
+```
+
+署名がないため、Windowsの警告が出ることがあります。`VCRUNTIME140.dll` がないと出たら、[Visual C++ 再頒布可能パッケージ](https://aka.ms/vs/17/release/vc_redist.x64.exe)を入れてください。
+
 ## ビルド
 
 Blood 0.0.30 と Clang が必要です。Bloodはまだ開発中の言語なので、ほかの版では動かないことがあります。
